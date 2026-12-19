@@ -120,6 +120,80 @@ describe("git dates", () => {
   });
 });
 
+describe("git dates in a shallow clone", () => {
+  let root: string;
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, timeout: 30_000, stdio: "pipe" });
+  const commit = (cwd: string, msg: string, date: string) =>
+    execFileSync(
+      "git",
+      ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", msg],
+      {
+        cwd,
+        timeout: 30_000,
+        stdio: "pipe",
+        env: { ...process.env, GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date },
+      },
+    );
+
+  beforeAll(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "created-modified-date-shallow-"));
+    const origin = path.join(root, "origin");
+    fs.mkdirSync(path.join(origin, "content"), { recursive: true });
+    git(origin, "init", "-q");
+    fs.writeFileSync(path.join(origin, "content", "old.md"), "# Old\n");
+    git(origin, "add", ".");
+    commit(origin, "old", "2024-01-01T00:00:00Z");
+    fs.writeFileSync(path.join(origin, "content", "new.md"), "# New\n");
+    git(origin, "add", ".");
+    commit(origin, "new", "2024-06-01T00:00:00Z");
+    git(root, "clone", "-q", "--depth", "1", `file://${origin}`, "shallow");
+    git(root, "clone", "-q", `file://${origin}`, "full");
+  });
+
+  afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const run = async (clone: string) => {
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...a) => {
+      logs.push(a.join(" "));
+    });
+    try {
+      const dir = path.join(root, clone, "content");
+      const ctx = { argv: { directory: dir } } as unknown as BuildCtx;
+      const [factory] = CreatedModifiedDate({ priority: ["git"] }).markdownPlugins!(ctx) as [
+        () => (tree: unknown, file: VFile) => Promise<void>,
+      ];
+      const transform = factory();
+      const modified: string[] = [];
+      for (const name of ["old.md", "new.md"]) {
+        const file = new VFile("");
+        file.data = { relativePath: name, filePath: path.join(dir, name) } as never;
+        await transform({ type: "root", children: [] }, file);
+        modified.push((file.data as { dates: { modified: Date } }).dates.modified.toISOString());
+      }
+      return { modified, logs };
+    } finally {
+      spy.mockRestore();
+    }
+  };
+
+  it("warns once that the dates are wrong (every page gets the latest commit's date)", async () => {
+    const { modified, logs } = await run("shallow");
+    // what a depth-1 clone gives: the old note has the new commit's date
+    expect(modified).toEqual(["2024-06-01T00:00:00.000Z", "2024-06-01T00:00:00.000Z"]);
+    const warnings = logs.filter((l) => l.includes("shallow clone"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("git fetch --unshallow");
+  });
+
+  it("doesn't warn with the full history, where the dates are right", async () => {
+    const { modified, logs } = await run("full");
+    expect(modified).toEqual(["2024-01-01T00:00:00.000Z", "2024-06-01T00:00:00.000Z"]);
+    expect(logs.filter((l) => l.includes("shallow clone"))).toEqual([]);
+  });
+});
+
 describe("git dates with a symlinked content folder", () => {
   // content/ -> a vault kept in its own git repository outside the project (issue #2)
   let base: string;
