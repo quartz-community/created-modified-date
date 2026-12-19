@@ -144,6 +144,31 @@ export const CreatedModifiedDate: QuartzTransformerPlugin<Partial<CreatedModifie
             );
           }
           const reportedDirs = new Set<string>();
+          const checkedShallow = new Set<string>();
+          /**
+           * A shallow clone (Cloudflare Pages, Netlify and others clone with depth 1) has no
+           * history before its oldest fetched commit, so git reports that commit's date for every
+           * file not changed since: with depth 1, every page gets the latest commit's date. Said
+           * once per repository; the dates are still used (files changed within the fetched
+           * history are right).
+           */
+          const warnIfShallow = (git: GitRepo) => {
+            if (checkedShallow.has(git.workdir)) return;
+            checkedShallow.add(git.workdir);
+            let shallow = false;
+            try {
+              shallow = git.repo.isShallow();
+            } catch {
+              return;
+            }
+            if (!shallow) return;
+            console.log(
+              styleText(
+                "yellow",
+                `\nWarning: ${git.workdir} is a shallow clone, so git dates are wrong: a page not changed in the fetched history gets the date of the oldest fetched commit (with a depth-1 clone, every page gets the latest commit's date). Fetch the full history (\`git fetch --unshallow\` before building, or \`fetch-depth: 0\` with actions/checkout), or put the dates in frontmatter.`,
+              ),
+            );
+          };
 
           return async (_tree: Root, file: VFile) => {
             let created: Date | undefined = undefined;
@@ -178,6 +203,7 @@ export const CreatedModifiedDate: QuartzTransformerPlugin<Partial<CreatedModifie
                   }
                   continue;
                 }
+                warnIfShallow(git);
                 try {
                   modified = parseDate(
                     fp,
